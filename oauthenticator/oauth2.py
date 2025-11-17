@@ -1385,28 +1385,15 @@ class OAuthenticator(Authenticator):
             )
             return False
 
-        token_info = auth_state.get("token_response")
-        auth_model = None
-        try:
-            auth_model = await self._token_to_auth_model(token_info)
-        except HTTPClientError as e:
-            # assume any client error means an expired token
-            # most likely 401 or 403 for well-behaved providers
-            if 400 <= e.code < 500:
-                self.log.info(
-                    f"Error refreshing auth with current access_token for {user.name}: {e}. Will try to refresh, if possible."
-                )
-            else:
-                raise
         refresh_token = auth_state.get("refresh_token", None)
-        if refresh_token and not auth_model:
-            self.log.info(f"Refreshing oauth access token for {user.name}")
-            # access_token expired, try refreshing with refresh_token
+        if refresh_token:
+            # refreshing oauth state using refresh_token
             refresh_token_params = self.build_refresh_token_request_params(
                 refresh_token
             )
             try:
                 token_info = await self.get_token_info(handler, refresh_token_params)
+                # FIXME: Ignore auth server errors (5xx or timeout)
             except Exception as e:
                 self.log.info(
                     f"Error using refresh_token for {user.name}: {e}. Requiring fresh login."
@@ -1420,15 +1407,23 @@ class OAuthenticator(Authenticator):
             # in which case, keep the current one
             if not token_info.get("refresh_token"):
                 token_info["refresh_token"] = refresh_token
-            try:
-                auth_model = await self._token_to_auth_model(token_info)
-            except Exception as e:
-                # this means we were issued a fresh access token,
-                # but it didn't work! Fail harder?
-                self.log.error(
-                    f"Error refreshing auth with fresh access_token for {user.name}: {e}. Requiring fresh login."
-                )
-                return False
+        else:
+            # no refresh token, use stored token_response
+            token_info = auth_state.get("token_response")
+
+        # Update userdata
+        auth_model = None
+        try:
+            auth_model = await self._token_to_auth_model(token_info)
+            # FIXME: Ignore auth server errors iff access_token has not
+            # expired (using expires_in)
+        except Exception as e:
+            # we already used our refresh_token (if we could), but cannot
+            # update the userdata
+            self.log.error(
+                f"Error refreshing oauth userdata for {user.name}: {e}. Requiring fresh login."
+            )
+            return False
 
         # return False if auth_model is None for "needs new login"
         return auth_model or False
